@@ -1,0 +1,61 @@
+# Vector configuration for log collection
+# Collects Docker container logs and forwards to VictoriaLogs
+
+# ─── Sources ───
+
+[sources.docker_logs]
+type = "docker_logs"
+docker_host = "/var/run/docker.sock"
+
+# ─── Transforms ───
+
+[transforms.parse_logs]
+type = "remap"
+inputs = ["docker_logs"]
+source = '''
+  # Try to parse message as JSON (structured logs from apps)
+  parsed, err = parse_json(.message)
+  if err == null {
+    . = merge(., parsed)
+  }
+
+  # Ensure we have required fields
+  .service = get(.label."com.docker.compose.service") ?? .container_name ?? "unknown"
+  .host = get_hostname!()
+
+  # Use existing timestamp or set current time
+  if !exists(.timestamp) {
+    .timestamp = now()
+  }
+'''
+
+[transforms.filter_app_logs]
+type = "filter"
+inputs = ["parse_logs"]
+condition = '''
+  # Accept all logs for now to debug missing data
+  true
+'''
+
+# ─── Sinks ───
+
+[sinks.victorialogs]
+type = "elasticsearch"
+inputs = ["filter_app_logs"]
+endpoints = ["http://victorialogs:9428/insert/elasticsearch/"]
+id_key = "id"
+api_version = "v8"
+compression = "gzip"
+healthcheck.enabled = false
+mode = "bulk"
+
+[sinks.victorialogs.query]
+_msg_field = "message"
+_time_field = "timestamp"
+_stream_fields = "service,host"
+
+# Also print to stdout for debugging
+[sinks.console]
+type = "console"
+inputs = ["filter_app_logs"]
+encoding.codec = "json"

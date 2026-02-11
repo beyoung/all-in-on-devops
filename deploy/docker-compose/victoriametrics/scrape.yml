@@ -1,0 +1,18 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+
+scrape_configs:
+  - job_name: "fastapi"
+    static_configs:
+      - targets: ["fastapi-app:8000"]
+    metrics_path: "/metrics"
+
+  - job_name: "fiber"
+    static_configs:
+      - targets: ["fiber-app:8080"]
+    metrics_path: "/metrics"
+
+  - job_name: "victoriametrics"
+    static_configs:
+      - targets: ["localhost:8428"]

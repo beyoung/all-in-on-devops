@@ -1,0 +1,170 @@
+services:
+  # ─── Infrastructure ───
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-demo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-demo123}
+      POSTGRES_DB: ${POSTGRES_DB:-tasks_db}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init-db:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-demo}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ─── Application Services ───
+  fastapi-app:
+    build:
+      context: ../../apps/fastapi-app
+      dockerfile: Dockerfile
+    container_name: fastapi-app
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://demo:demo123@postgres:5432/tasks_db}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      OTLP_ENDPOINT: ${OTLP_ENDPOINT:-victoriatraces:4317}
+      SERVICE_NAME: fastapi-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  fiber-app:
+    build:
+      context: ../../apps/fiber-app
+      dockerfile: Dockerfile
+    container_name: fiber-app
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://demo:demo123@postgres:5432/tasks_db}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      OTLP_ENDPOINT: ${OTLP_ENDPOINT:-victoriatraces:4317}
+      FASTAPI_URL: ${FASTAPI_URL:-http://fastapi-app:8000}
+      SERVICE_NAME: fiber-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      fastapi-app:
+        condition: service_started
+    restart: unless-stopped
+
+  # ─── Observability Stack ───
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:v1.135.0
+    container_name: victoriametrics
+    ports:
+      - "8428:8428"
+    volumes:
+      - vmdata:/storage
+      - ./victoriametrics/scrape.yml:/etc/victoriametrics/scrape.yml:ro
+    command:
+      - "--storageDataPath=/storage"
+      - "--promscrape.config=/etc/victoriametrics/scrape.yml"
+      - "--retentionPeriod=30d"
+    restart: unless-stopped
+
+  victorialogs:
+    image: victoriametrics/victoria-logs:v1.45.0
+    container_name: victorialogs
+    ports:
+      - "9428:9428"
+    volumes:
+      - vldata:/victoria-logs-data
+    command:
+      - "--storageDataPath=/victoria-logs-data"
+      - "--retentionPeriod=30d"
+    restart: unless-stopped
+
+  victoriatraces:
+    image: victoriametrics/victoria-traces:latest
+    container_name: victoriatraces
+    ports:
+      - "10428:10428"
+      - "4317:4317"
+    volumes:
+      - vtdata:/victoria-traces-data
+    command:
+      - "--storageDataPath=/victoria-traces-data"
+    restart: unless-stopped
+
+  vector:
+    image: timberio/vector:latest-alpine
+    container_name: vector
+    volumes:
+      - ./vector/vector.toml:/etc/vector/vector.toml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - victorialogs
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.2.0
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafanadata:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    environment:
+      GF_INSTALL_PLUGINS: victoriametrics-metrics-datasource,victoriametrics-logs-datasource
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+    depends_on:
+      - victoriametrics
+      - victorialogs
+      - victoriatraces
+    restart: unless-stopped
+
+  k6:
+    image: grafana/k6:latest
+    container_name: k6
+    volumes:
+      - ../../scripts/k6:/scripts
+    environment:
+      - FASTAPI_URL=http://fastapi-app:8000
+      - FIBER_URL=http://fiber-app:8080
+      - K6_PROMETHEUS_RW_SERVER_URL=http://victoriametrics:8428/api/v1/import/prometheus
+      - K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM=false
+      - K6_PROMETHEUS_RW_NAMESPACE=k6
+      - K6_PROMETHEUS_RW_STALE_MARKERS=true
+    command: ["run", "-o", "experimental-prometheus-rw", "--tag", "test_id=demo", "/scripts/load-test.js"]
+    profiles: ["tools"]
+    depends_on:
+      - fastapi-app
+      - fiber-app
+      - victoriametrics
+
+volumes:
+  pgdata:
+  redisdata:
+  vmdata:
+  vldata:
+  vtdata:
+  grafanadata:
